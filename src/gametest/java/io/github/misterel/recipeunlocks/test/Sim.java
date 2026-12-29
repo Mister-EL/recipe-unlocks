@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.core.BlockPos;
@@ -26,6 +27,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.CommonListenerCookie;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.InventoryMenu;
@@ -65,8 +67,13 @@ final class Sim {
 
     /** A real server-side player with a loopback connection, standing at the test's origin. */
     static ServerPlayer join(GameTestHelper helper, GameType mode) {
+        return join(helper, mode, UUID.randomUUID(), "ru_test_" + PLAYER_NUMBER.incrementAndGet());
+    }
+
+    /** Joins a player with a chosen UUID and name, loading saved playerdata when the same UUID returns. */
+    static ServerPlayer join(GameTestHelper helper, GameType mode, UUID uuid, String name) {
         ServerLevel level = helper.getLevel();
-        GameProfile profile = new GameProfile(UUID.randomUUID(), "ru_test_" + PLAYER_NUMBER.incrementAndGet());
+        GameProfile profile = new GameProfile(uuid, name);
         CommonListenerCookie cookie = CommonListenerCookie.createInitial(profile, false);
         ServerPlayer player = new ServerPlayer(level.getServer(), level, profile, cookie.clientInformation());
         Connection connection = new Connection(PacketFlow.SERVERBOUND);
@@ -80,10 +87,22 @@ final class Sim {
         return player;
     }
 
+    static void op(ServerPlayer player) {
+        player.level().getServer().getPlayerList().op(player.nameAndId(), Optional.of(LevelBasedPermissionSet.GAMEMASTER), Optional.empty());
+    }
+
+    static void deop(ServerPlayer player) {
+        player.level().getServer().getPlayerList().deop(player.nameAndId());
+    }
+
     static void leave(ServerPlayer player) {
         JOINED.remove(player);
         CHANNELS.remove(player);
-        player.level().getServer().getPlayerList().remove(player);
+        var list = player.level().getServer().getPlayerList();
+        if (list.isOp(player.nameAndId())) {
+            list.deop(player.nameAndId());
+        }
+        list.remove(player);
     }
 
     static void leaveAll() {
@@ -150,11 +169,21 @@ final class Sim {
         server.getCommands().performPrefixedCommand(server.createCommandSourceStack(), command);
     }
 
+    /** Runs a command as {@code player} with that player's actual permissions. */
+    static void command(ServerPlayer player, String command) {
+        player.level().getServer().getCommands().performPrefixedCommand(player.createCommandSourceStack(), command);
+    }
+
     /** Sends the same packet a client sends for a left click on a slot of the open menu. */
     static void clickSlot(ServerPlayer player, int slot) {
+        clickSlot(player, slot, 0, ContainerInput.PICKUP);
+    }
+
+    /** Sends a container click packet with the chosen button and click type. */
+    static void clickSlot(ServerPlayer player, int slot, int button, ContainerInput input) {
         AbstractContainerMenu menu = player.containerMenu;
         player.connection.handleContainerClick(new ServerboundContainerClickPacket(
-                menu.containerId, menu.getStateId(), (short) slot, (byte) 0, ContainerInput.PICKUP, Int2ObjectMaps.emptyMap(), HashedStack.EMPTY));
+                menu.containerId, menu.getStateId(), (short) slot, (byte) button, input, Int2ObjectMaps.emptyMap(), HashedStack.EMPTY));
     }
 
     /** Places {@code block} at the given cell of the test and lets the player break it, as mining does. */

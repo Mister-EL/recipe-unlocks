@@ -3,12 +3,17 @@ package io.github.misterel.recipeunlocks.unlock;
 import com.mojang.logging.LogUtils;
 import io.github.misterel.recipeunlocks.config.ConfigLoader;
 import io.github.misterel.recipeunlocks.config.ModConfig;
+import io.github.misterel.recipeunlocks.gui.UnlocksMenu;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
 import net.minecraft.advancements.AdvancementHolder;
@@ -275,13 +280,88 @@ public final class UnlockManager {
         ProgressData data = ProgressData.get(server);
         ProgressData.PlayerProgress progress = data.peek(player.getUUID());
         if (progress != null) {
+            applyPending(player, progress, data);
             releaseWithheld(player, current, progress, data);
             for (UnlockIndex.Entry entry : current.entries()) {
                 tryUnlock(player, entry, progress, data);
             }
         }
+        syncSnapshot(player);
         // New rules may already be done: their recipes were in the book before.
         checkAchievements(player);
+    }
+
+    /** Applies operator grants and revocations queued while this player was offline. */
+    private static void applyPending(ServerPlayer player, ProgressData.PlayerProgress progress, ProgressData data) {
+        MinecraftServer server = player.level().getServer();
+        boolean changed = false;
+        if (!progress.pendingTake.isEmpty()) {
+            List<RecipeHolder<?>> known = new ArrayList<>();
+            for (Identifier id : List.copyOf(progress.pendingTake)) {
+                progress.awarded.remove(id);
+                ResourceKey<Recipe<?>> key = ResourceKey.create(Registries.RECIPE, id);
+                if (player.getRecipeBook().contains(key)) {
+                    server.getRecipeManager().byKey(key).ifPresent(known::add);
+                }
+            }
+            progress.pendingTake.clear();
+            changed = true;
+            revoke(player, known, progress, true);
+        }
+        if (!progress.pendingGive.isEmpty()) {
+            List<RecipeHolder<?>> missing = new ArrayList<>();
+            for (Identifier id : List.copyOf(progress.pendingGive)) {
+                ResourceKey<Recipe<?>> key = ResourceKey.create(Registries.RECIPE, id);
+                if (!player.getRecipeBook().contains(key)) {
+                    server.getRecipeManager().byKey(key).ifPresent(missing::add);
+                }
+            }
+            progress.pendingGive.clear();
+            changed = true;
+            if (!missing.isEmpty()) {
+                grantPastRules(missing, () -> player.awardRecipes(missing));
+            }
+        }
+        if (changed) {
+            data.setDirty();
+        }
+    }
+
+    /** Saves the player's current name and known ruled recipes so the panel can display them when offline. */
+    public static void syncSnapshot(ServerPlayer player) {
+        if (player instanceof FakePlayer) {
+            return;
+        }
+        MinecraftServer server = player.level().getServer();
+        ProgressData data = ProgressData.get(server);
+        ProgressData.PlayerProgress progress = data.of(player.getUUID());
+        boolean dirty = false;
+
+        String name = player.getGameProfile().name();
+        if (!name.equals(progress.name)) {
+            progress.name = name;
+            dirty = true;
+        }
+        if (!progress.snapshotSynced) {
+            progress.snapshotSynced = true;
+            dirty = true;
+        }
+        Set<Identifier> known = new LinkedHashSet<>();
+        for (UnlockIndex.Entry entry : index(server).entries()) {
+            for (RecipeHolder<?> recipe : entry.recipes()) {
+                if (player.getRecipeBook().contains(recipe.id())) {
+                    known.add(recipe.id().identifier());
+                }
+            }
+        }
+        if (!known.equals(progress.knownRuled)) {
+            progress.knownRuled.clear();
+            progress.knownRuled.addAll(known);
+            dirty = true;
+        }
+        if (dirty) {
+            data.setDirty();
+        }
     }
 
     private static void tryUnlock(ServerPlayer player, UnlockIndex.Entry entry, ProgressData.PlayerProgress progress, ProgressData data) {
@@ -325,8 +405,12 @@ public final class UnlockManager {
         }
         progress.counters.clear();
         progress.awarded.clear();
+        progress.pendingGive.clear();
+        progress.pendingTake.clear();
         data.setDirty();
-        return revoke(player, revoke, progress, false);
+        int revoked = revoke(player, revoke, progress, false);
+        syncSnapshot(player);
+        return revoked;
     }
 
     /** What a give or take command did. */
@@ -348,6 +432,7 @@ public final class UnlockManager {
         if (!missing.isEmpty()) {
             grantPastRules(missing, () -> player.awardRecipes(missing));
         }
+        syncSnapshot(player);
         return new CommandResult(missing.size(), problems);
     }
 
@@ -380,7 +465,9 @@ public final class UnlockManager {
             }
         }
         data.setDirty();
-        return new CommandResult(revoke(player, known, progress, true), problems);
+        int revoked = revoke(player, known, progress, true);
+        syncSnapshot(player);
+        return new CommandResult(revoked, problems);
     }
 
     private static List<RecipeHolder<?>> recipesNamed(MinecraftServer server, String what, List<String> problems) {
@@ -435,7 +522,9 @@ public final class UnlockManager {
         }
         ProgressData.get(server).setDirty();
         // A result that is already on screen would otherwise be taken and bring the recipe back.
-        player.closeContainer();
+        if (player.connection != null && !(player.containerMenu instanceof UnlocksMenu)) {
+            player.closeContainer();
+        }
         player.inventoryMenu.slotsChanged(player.inventoryMenu.getCraftSlots());
         return recipes.size();
     }
@@ -485,6 +574,174 @@ public final class UnlockManager {
         }
     }
 
+    /** One player's state for a single rule, shown on the operator panel's player screen. */
+    public record PlayerStatus(UUID id, String name, boolean online, boolean unlocked, String progress) {}
+
+    /** How many tracked players have unlocked a rule out of all known players. */
+    public record EntrySummary(int unlocked, int total) {}
+
+    public static boolean isUnlocked(ServerPlayer player, UnlockIndex.Entry entry) {
+        return entry.recipes().stream().allMatch(recipe -> player.getRecipeBook().contains(recipe.id()));
+    }
+
+    private static boolean isUnlockedOffline(ProgressData.PlayerProgress progress, UnlockIndex.Entry entry) {
+        for (RecipeHolder<?> recipe : entry.recipes()) {
+            Identifier id = recipe.id().identifier();
+            if (progress.pendingGive.contains(id)) {
+                continue;
+            }
+            if (progress.pendingTake.contains(id)) {
+                return false;
+            }
+            boolean known = progress.knownRuled.contains(id) || !progress.snapshotSynced && progress.awarded.contains(id);
+            if (!known) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Counts how many known players (online and offline) have unlocked {@code entry}. */
+    public static EntrySummary entrySummary(MinecraftServer server, UnlockIndex.Entry entry) {
+        Set<UUID> seen = new HashSet<>();
+        int unlocked = 0;
+        int total = 0;
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player instanceof FakePlayer) {
+                continue;
+            }
+            seen.add(player.getUUID());
+            total++;
+            if (isUnlocked(player, entry)) {
+                unlocked++;
+            }
+        }
+        for (Map.Entry<UUID, ProgressData.PlayerProgress> stored : ProgressData.get(server).allPlayers().entrySet()) {
+            if (seen.add(stored.getKey())) {
+                total++;
+                if (isUnlockedOffline(stored.getValue(), entry)) {
+                    unlocked++;
+                }
+            }
+        }
+        return new EntrySummary(unlocked, total);
+    }
+
+    /** All players' statuses for {@code entry}: online players first, then offline, sorted by name. */
+    public static List<PlayerStatus> playerStatuses(MinecraftServer server, UnlockIndex.Entry entry, boolean onlineOnly) {
+        ProgressData data = ProgressData.get(server);
+        Set<UUID> seen = new HashSet<>();
+        List<PlayerStatus> result = new ArrayList<>();
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player instanceof FakePlayer) {
+                continue;
+            }
+            seen.add(player.getUUID());
+            ProgressData.PlayerProgress stored = data.peek(player.getUUID());
+            ProgressData.PlayerProgress progress = stored != null ? stored : new ProgressData.PlayerProgress();
+            boolean unlocked = isUnlocked(player, entry);
+            String desc = unlocked ? "открыт" : entry.expr().describe(counterOf(progress));
+            result.add(new PlayerStatus(player.getUUID(), player.getGameProfile().name(), true, unlocked, desc));
+        }
+        if (!onlineOnly) {
+            for (Map.Entry<UUID, ProgressData.PlayerProgress> stored : data.allPlayers().entrySet()) {
+                UUID id = stored.getKey();
+                if (!seen.add(id)) {
+                    continue;
+                }
+                ProgressData.PlayerProgress progress = stored.getValue();
+                boolean unlocked = isUnlockedOffline(progress, entry);
+                String name = progress.name.isEmpty() ? id.toString().substring(0, 8) : progress.name;
+                String desc = unlocked ? "открыт" : entry.expr().describe(counterOf(progress));
+                result.add(new PlayerStatus(id, name, false, unlocked, desc));
+            }
+        }
+        result.sort(Comparator.comparing(PlayerStatus::online).reversed()
+                .thenComparing(PlayerStatus::name, String.CASE_INSENSITIVE_ORDER)
+                .thenComparing(PlayerStatus::id));
+        return result;
+    }
+
+    /** Grants a rule's recipes to an online or offline player (used by the operator panel). */
+    public static int giveEntry(MinecraftServer server, UUID playerId, UnlockIndex.Entry entry) {
+        ServerPlayer online = server.getPlayerList().getPlayer(playerId);
+        if (online != null) {
+            List<RecipeHolder<?>> missing = new ArrayList<>();
+            for (RecipeHolder<?> recipe : entry.recipes()) {
+                if (!online.getRecipeBook().contains(recipe.id())) {
+                    missing.add(recipe);
+                }
+            }
+            if (!missing.isEmpty()) {
+                grantPastRules(missing, () -> online.awardRecipes(missing));
+            }
+            syncSnapshot(online);
+            return missing.size();
+        }
+        ProgressData data = ProgressData.get(server);
+        ProgressData.PlayerProgress progress = data.of(playerId);
+        int changed = 0;
+        for (RecipeHolder<?> recipe : entry.recipes()) {
+            Identifier id = recipe.id().identifier();
+            boolean wasKnown = !progress.pendingTake.contains(id)
+                    && (progress.pendingGive.contains(id) || progress.knownRuled.contains(id) || !progress.snapshotSynced && progress.awarded.contains(id));
+            progress.pendingTake.remove(id);
+            progress.pendingGive.add(id);
+            progress.knownRuled.add(id);
+            if (!wasKnown) {
+                changed++;
+            }
+        }
+        data.setDirty();
+        return changed;
+    }
+
+    /** Revokes a rule's recipes and clears its rule counters for an online or offline player. */
+    public static int takeEntry(MinecraftServer server, UUID playerId, UnlockIndex.Entry entry) {
+        ServerPlayer online = server.getPlayerList().getPlayer(playerId);
+        ProgressData data = ProgressData.get(server);
+        ProgressData.PlayerProgress progress = data.of(playerId);
+
+        Set<ResourceKey<Recipe<?>>> keys = new HashSet<>();
+        entry.recipes().forEach(recipe -> keys.add(recipe.id()));
+        for (UnlockIndex.Entry other : index(server).entries()) {
+            if (other.recipes().stream().anyMatch(recipe -> keys.contains(recipe.id()))) {
+                other.expr().forEachCondition(condition -> progress.counters.removeInt(condition.counterKey()));
+            }
+        }
+        if (online != null) {
+            List<RecipeHolder<?>> known = new ArrayList<>();
+            for (RecipeHolder<?> recipe : entry.recipes()) {
+                Identifier id = recipe.id().identifier();
+                progress.awarded.remove(id);
+                progress.pendingGive.remove(id);
+                progress.pendingTake.remove(id);
+                if (online.getRecipeBook().contains(recipe.id())) {
+                    known.add(recipe);
+                }
+            }
+            data.setDirty();
+            int revoked = revoke(online, known, progress, true);
+            syncSnapshot(online);
+            return revoked;
+        }
+        int revoked = 0;
+        for (RecipeHolder<?> recipe : entry.recipes()) {
+            Identifier id = recipe.id().identifier();
+            boolean wasKnown = !progress.pendingTake.contains(id)
+                    && (progress.pendingGive.contains(id) || progress.knownRuled.contains(id) || !progress.snapshotSynced && progress.awarded.contains(id));
+            progress.awarded.remove(id);
+            progress.pendingGive.remove(id);
+            progress.knownRuled.remove(id);
+            progress.pendingTake.add(id);
+            if (wasKnown) {
+                revoked++;
+            }
+        }
+        data.setDirty();
+        return revoked;
+    }
+
     /** One line per rule: unlocked, or the rule with the player's numbers filled in. */
     public static List<String> describeProgress(ServerPlayer player) {
         MinecraftServer server = player.level().getServer();
@@ -492,7 +749,7 @@ public final class UnlockManager {
         ProgressData.PlayerProgress progress = stored != null ? stored : new ProgressData.PlayerProgress();
         List<String> lines = new ArrayList<>();
         for (UnlockIndex.Entry entry : index(server).entries()) {
-            boolean unlocked = entry.recipes().stream().allMatch(recipe -> player.getRecipeBook().contains(recipe.id()));
+            boolean unlocked = isUnlocked(player, entry);
             lines.add(entry.output() + ": " + (unlocked ? "открыт" : entry.expr().describe(counterOf(progress))));
         }
         return lines;

@@ -49,6 +49,11 @@ public final class RecipeUnlocksTests {
         QUICK.put("give_and_take", FeatureTests::giveAndTake);
         QUICK.put("places_count_on_entering", FeatureTests::placesCountOnEntering);
         QUICK.put("achievements_for_known_recipes", FeatureTests::achievementsForKnownRecipes);
+        QUICK.put("gui_access_and_layout", GuiTests::guiAccessAndLayout);
+        QUICK.put("gui_pagination", GuiTests::guiPagination);
+        QUICK.put("gui_players_offline_and_actions", GuiTests::guiPlayersOfflineAndActions);
+        QUICK.put("gui_reload_button", GuiTests::guiReloadButton);
+        QUICK.put("gui_slot_protection", GuiTests::guiSlotProtection);
         SLOW.put("crafter_follows_owner", LockTests::crafterFollowsOwner);
 
         QUICK.forEach((name, test) -> FUNCTIONS.register(name, () -> test));

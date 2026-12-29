@@ -26,6 +26,16 @@ public abstract class ServerRecipeBookMixin {
 
     @Inject(method = "addRecipes", at = @At("RETURN"))
     private void recipeUnlocks$countForAchievements(Collection<RecipeHolder<?>> recipes, ServerPlayer player, CallbackInfoReturnable<Integer> cir) {
+        if (player != null && player.connection != null) {
+            UnlockManager.syncSnapshot(player);
+        }
         UnlockManager.checkAchievements(player);
+    }
+
+    @Inject(method = "removeRecipes", at = @At("RETURN"))
+    private void recipeUnlocks$syncAfterRemove(Collection<RecipeHolder<?>> recipes, ServerPlayer player, CallbackInfoReturnable<Integer> cir) {
+        if (player != null && player.connection != null) {
+            UnlockManager.syncSnapshot(player);
+        }
     }
 }

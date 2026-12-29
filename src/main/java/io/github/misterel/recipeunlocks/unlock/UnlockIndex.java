@@ -24,6 +24,7 @@ import net.minecraft.tags.TagKey;
 import net.minecraft.util.context.ContextMap;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
 import net.minecraft.world.item.crafting.RecipeManager;
@@ -35,8 +36,12 @@ import net.minecraft.world.item.crafting.display.SlotDisplayContext;
  * Rebuilt whenever the config, the recipes or the advancements change.
  */
 public final class UnlockIndex {
-    /** One rule with the recipes it unlocks. */
-    public record Entry(String output, Expr expr, List<RecipeHolder<?>> recipes) {}
+    /** One rule with the recipes it unlocks and the item used to show it in the panel. */
+    public record Entry(String output, Expr expr, List<RecipeHolder<?>> recipes, Item icon) {
+        public ItemStack iconStack() {
+            return new ItemStack(this.icon);
+        }
+    }
 
     /** One per-player number: how many times a player did {@code trigger} on {@code target}. */
     public static final class Counter {
@@ -99,7 +104,7 @@ public final class UnlockIndex {
                 if (unlocked.isEmpty()) {
                     continue;
                 }
-                Entry entry = new Entry(rule.output(), rule.expr(), unlocked);
+                Entry entry = new Entry(rule.output(), rule.expr(), unlocked, index.resolveIcon(rule.output(), unlocked));
                 index.entries.add(entry);
                 unlocked.forEach(recipe -> index.ruled.add(recipe.id()));
                 rule.expr().forEachCondition(condition -> {
@@ -120,6 +125,13 @@ public final class UnlockIndex {
         return index;
     }
 
+    private ContextMap slotDisplayContext() {
+        return new ContextMap.Builder()
+                .withParameter(SlotDisplayContext.FUEL_VALUES, this.server.fuelValues())
+                .withParameter(SlotDisplayContext.REGISTRIES, this.server.registryAccess())
+                .create(SlotDisplayContext.CONTEXT);
+    }
+
     /** Result item -> recipes, taken from what every recipe shows in the recipe book. Built on first use. */
     private Map<Item, Set<RecipeHolder<?>>> byResult() {
         if (this.byResult != null) {
@@ -128,10 +140,7 @@ public final class UnlockIndex {
         MinecraftServer server = this.server;
         Map<Item, Set<RecipeHolder<?>>> byResult = new HashMap<>();
         // Built from the server, not from a level: the rules may be resolved before the world is loaded.
-        ContextMap context = new ContextMap.Builder()
-                .withParameter(SlotDisplayContext.FUEL_VALUES, server.fuelValues())
-                .withParameter(SlotDisplayContext.REGISTRIES, server.registryAccess())
-                .create(SlotDisplayContext.CONTEXT);
+        ContextMap context = this.slotDisplayContext();
         for (RecipeHolder<?> recipe : server.getRecipeManager().getRecipes()) {
             if (recipe.value().isSpecial()) {
                 continue;
@@ -150,6 +159,54 @@ public final class UnlockIndex {
         }
         this.byResult = byResult;
         return byResult;
+    }
+
+    /** Representative item for a rule: the named item, first item of a tag, or result of the recipe. */
+    private Item resolveIcon(String output, List<RecipeHolder<?>> recipes) {
+        Target target = Target.parse(output);
+        if (target != null && target.kind() == Target.Kind.ID && BuiltInRegistries.ITEM.containsKey(target.id())) {
+            Item item = BuiltInRegistries.ITEM.getValue(target.id());
+            if (item != Items.AIR) {
+                return item;
+            }
+        }
+        if (target != null && target.kind() == Target.Kind.TAG) {
+            Optional<HolderSet.Named<Item>> tag = BuiltInRegistries.ITEM.get(TagKey.create(Registries.ITEM, target.id()));
+            if (tag.isPresent()) {
+                Map<Item, Set<RecipeHolder<?>>> byResult = this.byResult();
+                Item fallback = null;
+                for (var holder : tag.get()) {
+                    Item item = holder.value();
+                    if (item == Items.AIR) {
+                        continue;
+                    }
+                    if (!byResult.getOrDefault(item, Set.of()).isEmpty()) {
+                        return item;
+                    }
+                    if (fallback == null) {
+                        fallback = item;
+                    }
+                }
+                if (fallback != null) {
+                    return fallback;
+                }
+            }
+        }
+        ContextMap context = this.slotDisplayContext();
+        for (RecipeHolder<?> recipe : recipes) {
+            try {
+                for (RecipeDisplay display : recipe.value().display()) {
+                    for (ItemStack result : display.result().resolveForStacks(context)) {
+                        if (!result.isEmpty() && !result.is(Items.AIR)) {
+                            return result.getItem();
+                        }
+                    }
+                }
+            } catch (RuntimeException e) {
+                // Fall through to the next recipe or the default icon.
+            }
+        }
+        return Items.KNOWLEDGE_BOOK;
     }
 
     /** Ids of the items that have at least one recipe: what can be written on the left of a rule. */

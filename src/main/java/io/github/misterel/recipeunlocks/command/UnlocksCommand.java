@@ -5,6 +5,7 @@ import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import io.github.misterel.recipeunlocks.config.ModConfig;
+import io.github.misterel.recipeunlocks.gui.UnlocksMenu;
 import io.github.misterel.recipeunlocks.unlock.UnlockManager;
 import java.util.ArrayList;
 import java.util.List;
@@ -16,7 +17,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 
-/** {@code /unlocks reload | progress <player> | reset <player> | give <player> <what> | take <player> <what>} for operators. */
+/** {@code /unlocks [gui] | reload | progress <player> | reset <player> | give <player> <what> | take <player> <what>} for operators. */
 public final class UnlocksCommand {
     private static final int MAX_LINES = 40;
     private static final String WHAT = "what";
@@ -26,6 +27,8 @@ public final class UnlocksCommand {
     public static void register(RegisterCommandsEvent event) {
         event.getDispatcher().register(Commands.literal("unlocks")
                 .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                .executes(UnlocksCommand::gui)
+                .then(Commands.literal("gui").executes(UnlocksCommand::gui))
                 .then(Commands.literal("reload").executes(UnlocksCommand::reload))
                 .then(Commands.literal("progress")
                         .then(Commands.argument("player", EntityArgument.player()).executes(UnlocksCommand::progress)))
@@ -73,9 +76,18 @@ public final class UnlocksCommand {
         return Math.max(result.recipes(), 1);
     }
 
+    private static int gui(CommandContext<CommandSourceStack> context) throws CommandSyntaxException {
+        ServerPlayer player = context.getSource().getPlayerOrException();
+        UnlocksMenu.open(player);
+        return 1;
+    }
+
     private static int reload(CommandContext<CommandSourceStack> context) {
         CommandSourceStack source = context.getSource();
-        UnlockManager.LoadResult result = UnlockManager.loadConfig(source.getServer(), false);
+        return reportReload(source, UnlockManager.loadConfig(source.getServer(), false));
+    }
+
+    public static int reportReload(CommandSourceStack source, UnlockManager.LoadResult result) {
         if (!result.applied()) {
             source.sendFailure(Component.literal("Recipe Unlocks: конфиг не применён, действует прежний. " + String.join("; ", result.problems())));
             return 0;

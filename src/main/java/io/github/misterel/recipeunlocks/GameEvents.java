@@ -62,6 +62,7 @@ public final class GameEvents {
     @SubscribeEvent
     public static void onLogout(PlayerEvent.PlayerLoggedOutEvent event) {
         if (event.getEntity() instanceof ServerPlayer player) {
+            UnlockManager.syncSnapshot(player);
             PlaceTracker.forget(player);
         }
     }
